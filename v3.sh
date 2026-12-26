@@ -2,8 +2,8 @@
 
 # ==============================================================================
 # Script Name: ufw_professional_setup.sh
-# Description: UFW setup for Hetzner servers - blocks outbound traffic that
-#              triggers NetScan / abuse reports
+# Description: UFW setup for PasarGuard nodes on Hetzner - blocks outbound
+#              traffic that triggers NetScan / abuse reports
 # ==============================================================================
 
 GREEN='\033[0;32m'
@@ -18,12 +18,19 @@ fi
 
 # ------------------------------ Settings --------------------------------------
 
+# Every inbound port of your cores must be listed here (Xray inbounds and the
+# WireGuard listen port, e.g. "51820/udp").
 ALLOWED_PORTS=(
-    80 443 2096 8443 8080 62050 42538 2083 8880 2052 2082 2086 2095 2053 2087
+    80 443 2096 8443 8080 42538 2083 8880 2052 2082 2086 2095 2053 2087
 )
 
-# Blocked only on the public interface, so Docker bridges and Hetzner private
-# networks / vSwitch keep working.
+# IP address(es) of your PasarGuard panel. When set, the node ports accept
+# connections only from these addresses. Empty = open to everyone.
+# Example: PANEL_IPS=("1.2.3.4")
+PANEL_IPS=()
+
+# Blocked only on the public interface, so WireGuard, Docker bridges and Hetzner private
+# networks / vSwitch keep working inside the server.
 DENIED_OUTBOUND=(
     # --- Reserved / private (IANA special-purpose) ---
     "0.0.0.0/8"
@@ -108,6 +115,13 @@ SSH_PORTS=$( {
 [ -z "$SSH_PORTS" ] && SSH_PORTS="22"
 echo -e "${GREEN}[+] Detected SSH port(s): $(echo $SSH_PORTS)${NC}"
 
+# SERVICE_PORT (panel connection) and API_PORT (optional pg-node service)
+NODE_PORTS=$(cat /opt/*/.env 2>/dev/null \
+    | grep -E '^[[:space:]]*(SERVICE_PORT|API_PORT)[[:space:]]*=' \
+    | cut -d= -f2 | grep -oE '[0-9]+' | sort -un)
+[ -z "$NODE_PORTS" ] && NODE_PORTS="62050"
+echo -e "${GREEN}[+] Node port(s): $(echo $NODE_PORTS)${NC}"
+
 # ------------------------------ Rules -----------------------------------------
 
 FAILED=0
@@ -134,6 +148,15 @@ fi
 for port in "${ALLOWED_PORTS[@]}"; do
     rule allow "$port"
 done
+for port in $NODE_PORTS; do
+    if [ "${#PANEL_IPS[@]}" -eq 0 ]; then
+        rule allow "$port/tcp"
+    else
+        for ip in "${PANEL_IPS[@]}"; do
+            rule allow proto tcp from "$ip" to any port "$port"
+        done
+    fi
+done
 
 echo -e "${YELLOW}[*] Blocking outbound traffic on $WAN_IF...${NC}"
 # Keep DHCP lease renewal working (Hetzner Cloud uses a private DHCP address)
@@ -144,32 +167,73 @@ if [ ! -d /proc/sys/net/ipv6 ] || ! grep -qi '^IPV6=yes' /etc/default/ufw; then
     DENIED_OUTBOUND_V6=()
 fi
 
-# "out" covers programs on this server, "route" covers forwarded VPN clients
+# Layer 1 (UFW): programs on this server, including Xray. "reject" makes a
+# blocked connection fail at once instead of hanging until it times out.
 for subnet in "${DENIED_OUTBOUND[@]}" "${DENIED_OUTBOUND_V6[@]}"; do
     rule reject out on "$WAN_IF" to "$subnet"
-    rule route reject out on "$WAN_IF" to "$subnet"
 done
-for prefix in "" "route"; do
-    rule $prefix reject out on "$WAN_IF" proto tcp to any port "$DENIED_OUT_PORTS_TCP"
-    rule $prefix reject out on "$WAN_IF" proto udp to any port "$DENIED_OUT_PORTS_UDP"
-done
+rule reject out on "$WAN_IF" proto tcp to any port "$DENIED_OUT_PORTS_TCP"
+rule reject out on "$WAN_IF" proto udp to any port "$DENIED_OUT_PORTS_UDP"
 
-# Docker accepts bridge traffic before UFW sees it, so containers need the same
-# rules in DOCKER-USER. "ufw reset" restores after.rules, so this never piles up.
-if command -v docker > /dev/null 2>&1; then
-    {
-        echo "*filter"
-        echo ":DOCKER-USER - [0:0]"
-        for subnet in "${DENIED_OUTBOUND[@]}"; do
-            echo "-A DOCKER-USER -o $WAN_IF -d $subnet -m conntrack --ctstate NEW -j REJECT"
-        done
-        echo "-A DOCKER-USER -o $WAN_IF -p tcp -m multiport --dports $DENIED_OUT_PORTS_TCP -m conntrack --ctstate NEW -j REJECT"
-        echo "-A DOCKER-USER -o $WAN_IF -p udp -m multiport --dports $DENIED_OUT_PORTS_UDP -m conntrack --ctstate NEW -j REJECT"
-        echo "-A DOCKER-USER -j RETURN"
-        echo "COMMIT"
-    } >> /etc/ufw/after.rules
-    echo -e "${GREEN}[+] Docker found: container rules added${NC}"
+# Layer 2 (mangle POSTROUTING): everything that leaves the server, including
+# forwarded WireGuard and Docker traffic. The node puts its own "accept" rules
+# at the top of the FORWARD chain, so UFW route rules never see WireGuard users.
+# UFW loads and removes this layer through after.init (boot, enable, disable).
+build_layer2() {   # $1 = keep DHCP renewal (yes/no), the rest = subnets
+    local dhcp="$1"; shift
+    echo "*mangle"
+    echo ":ABUSE-OUT - [0:0]"
+    echo "-A ABUSE-OUT -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"
+    [ "$dhcp" = "yes" ] && echo "-A ABUSE-OUT -p udp --sport 68 --dport 67 -j RETURN"
+    local subnet
+    for subnet in "$@"; do
+        echo "-A ABUSE-OUT -d $subnet -j DROP"
+    done
+    echo "-A ABUSE-OUT -p tcp -m multiport --dports $DENIED_OUT_PORTS_TCP -j DROP"
+    echo "-A ABUSE-OUT -p udp -m multiport --dports $DENIED_OUT_PORTS_UDP -j DROP"
+    echo "COMMIT"
+}
+build_layer2 yes "${DENIED_OUTBOUND[@]}" > /etc/ufw/abuse-out.v4
+rm -f /etc/ufw/abuse-out.v6
+if [ "${#DENIED_OUTBOUND_V6[@]}" -gt 0 ]; then
+    build_layer2 no "${DENIED_OUTBOUND_V6[@]}" > /etc/ufw/abuse-out.v6
 fi
+
+cat > /etc/ufw/after.init <<EOF
+#!/bin/sh
+# Written by ufw_professional_setup.sh - called by UFW on start and stop
+WAN_IF="$WAN_IF"
+EOF
+cat >> /etc/ufw/after.init <<'EOF'
+
+remove() {
+    while "$1" -w -t mangle -D POSTROUTING -o "$WAN_IF" -j ABUSE-OUT 2>/dev/null; do :; done
+    "$1" -w -t mangle -F ABUSE-OUT 2>/dev/null
+    "$1" -w -t mangle -X ABUSE-OUT 2>/dev/null
+    return 0
+}
+load() {
+    [ -s "$2" ] || return 0
+    "$1-restore" -w -n < "$2" && "$1" -w -t mangle -I POSTROUTING -o "$WAN_IF" -j ABUSE-OUT
+}
+
+case "$1" in
+start)
+    remove iptables; remove ip6tables
+    ret=0
+    load iptables /etc/ufw/abuse-out.v4 || ret=1
+    load ip6tables /etc/ufw/abuse-out.v6 || ret=1
+    exit $ret
+    ;;
+stop|flush-all)
+    remove iptables; remove ip6tables
+    ;;
+status)
+    iptables -w -t mangle -vnL ABUSE-OUT
+    ;;
+esac
+EOF
+chmod 750 /etc/ufw/after.init
 
 ufw logging off > /dev/null
 sed -i 's+/etc/ufw/sysctl.conf+/etc/sysctl.conf+gI' /etc/default/ufw
@@ -180,6 +244,11 @@ if ! ufw --force enable; then
     exit 1
 fi
 systemctl enable ufw > /dev/null 2>&1
+
+if ! iptables -w -t mangle -S POSTROUTING 2>/dev/null | grep -q 'ABUSE-OUT'; then
+    echo -e "${RED}[!] The second layer (/etc/ufw/after.init) was not loaded.${NC}"
+    FAILED=1
+fi
 
 if [ "$FAILED" -ne 0 ]; then
     echo -e "${RED}[!] Enabled, but some rules failed. See the messages above.${NC}"
